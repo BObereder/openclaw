@@ -502,8 +502,10 @@ export async function maybeMigrateHeartbeatFilesToScratch(params: {
   cfg: OpenClawConfig;
   shouldRepair: boolean;
   env?: NodeJS.ProcessEnv;
+  preserveScratchSource?: boolean;
 }): Promise<HeartbeatScratchMigrationResult> {
   const env = params.env ?? process.env;
+  const keepForRollback = params.preserveScratchSource === true;
   const storePath = resolveCronJobsStorePathFromConfig(params.cfg, env);
   const changes: string[] = [];
   const warnings: string[] = [];
@@ -564,7 +566,7 @@ export async function maybeMigrateHeartbeatFilesToScratch(params: {
     let source: HeartbeatSource | RetainedHeartbeatSource | undefined;
     try {
       source = await readHeartbeatSource(params.cfg, agentId, {
-        recoverClaims: true,
+        recoverClaims: !keepForRollback,
         env,
         receipt,
       });
@@ -618,7 +620,9 @@ export async function maybeMigrateHeartbeatFilesToScratch(params: {
       }
     }
     const keepSource =
-      retainedSources.has(source.entryKey) || importAgents.length !== agents.length;
+      keepForRollback ||
+      retainedSources.has(source.entryKey) ||
+      importAgents.length !== agents.length;
     if (importAgents.length === 0 || (keepSource && !scratchWriteNeeded)) {
       continue;
     }
@@ -640,14 +644,16 @@ export async function maybeMigrateHeartbeatFilesToScratch(params: {
 
     // Claim before committing so path replacement cannot redirect imported bytes.
     // Retained shared files are restored after the same verified import boundary.
-    let claim: HeartbeatSourceClaim;
-    try {
-      claim = await claimHeartbeatSource(source);
-    } catch (error) {
-      warnings.push(
-        `${shortenHomePath(source.path)} was not migrated: ${errorMessage(error)}. Rerun doctor to retry safely.`,
-      );
-      continue;
+    let claim: HeartbeatSourceClaim | undefined;
+    if (!keepForRollback) {
+      try {
+        claim = await claimHeartbeatSource(source);
+      } catch (error) {
+        warnings.push(
+          `${shortenHomePath(source.path)} was not migrated: ${errorMessage(error)}. Rerun doctor to retry safely.`,
+        );
+        continue;
+      }
     }
 
     let importedAll = true;
@@ -701,10 +707,14 @@ export async function maybeMigrateHeartbeatFilesToScratch(params: {
         );
         verifiedScratch.set(monitor.id, destination);
         if (!keepSource || shouldWriteScratch) {
+          const label = monitor.displayName ?? monitor.name;
+          const pathname = shortenHomePath(source.path);
           groupChanges.push(
-            keepSource
-              ? `Copied ${shortenHomePath(source.path)} into cron scratch for ${monitor.displayName ?? monitor.name}; retained the shared legacy file because another automation owner's scratch was left unchanged.`
-              : `Migrated ${shortenHomePath(source.path)} into cron scratch for ${monitor.displayName ?? monitor.name}.`,
+            keepForRollback
+              ? `Copied ${pathname} into cron scratch for ${label}; retained the legacy file for release rollback.`
+              : keepSource
+                ? `Copied ${pathname} into cron scratch for ${label}; retained the shared legacy file because another automation owner's scratch was left unchanged.`
+                : `Migrated ${pathname} into cron scratch for ${label}.`,
           );
         }
       } catch (error) {
@@ -714,6 +724,24 @@ export async function maybeMigrateHeartbeatFilesToScratch(params: {
         importedAll = false;
       }
     }
+    // Keep an editable source out of the frozen launcher's rename-based rollback.
+    if (!claim) {
+      if (importedAll) {
+        try {
+          const current = await readHeartbeatSource(params.cfg, importAgents[0]![0], { env });
+          if (!current || current.retained || current.sha256 !== source.sha256) {
+            throw new Error("HEARTBEAT.md changed during migration");
+          }
+          changes.push(...groupChanges);
+        } catch (error) {
+          warnings.push(
+            `${shortenHomePath(source.path)} was not finalized: ${errorMessage(error)}. Rerun doctor to retry safely.`,
+          );
+        }
+      }
+      continue;
+    }
+
     // Pending cutover receipts fence execution. Keep migration-owned scratch on
     // interruption so retries can refresh it by CAS without ever resetting revisions.
     // An ordinary edit clears sourceSha256 and is never overwritten by a retry.

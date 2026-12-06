@@ -74,7 +74,7 @@ import {
   hasLegacyStateSources,
   isUpgradeRestorePath,
   outdatedDatabases,
-  stateUpgradeRefusal,
+  planStateUpgradeRecovery,
   type DatabaseTarget,
 } from "./state-upgrade-databases.js";
 import {
@@ -109,9 +109,29 @@ export async function upgradeStateDirectory(params: {
     observe: false,
     pluginValidation: "core-only",
   }).readConfigFileSnapshotForWrite();
+  const heartbeatSource = normalizeHeartbeatRepairSource(snapshot);
+  const projectedHeartbeat = tryProjectRetiredHeartbeatConfig(heartbeatSource.sourceConfig);
+  const heartbeatMigration =
+    projectedHeartbeat && !isDeepStrictEqual(projectedHeartbeat, heartbeatSource.sourceConfig)
+      ? {
+          config: projectedHeartbeat,
+          changes: heartbeatSource.changes,
+          pendingStateMigration: true as const,
+        }
+      : undefined;
+  let heartbeatRestore: StateUpgradeRestore | undefined;
+  if (heartbeatMigration) {
+    try {
+      heartbeatRestore = await beginStateUpgradeRestore(env);
+    } catch (error) {
+      return { status: "refused", reason: formatErrorMessage(error) };
+    }
+  }
   const initialSelection = await resolveDatabaseEngineSelection(snapshot.config, env);
   const inventory = await withDatabaseEngineSelection(initialSelection, () =>
-    discoverDatabases(stateDir, snapshot.config, env),
+    discoverDatabases(stateDir, snapshot.config, env, {
+      retireLegacyHeartbeat: heartbeatRestore !== undefined,
+    }),
   );
   const buildId = resolveRuntimeServiceBuildId() ?? resolveRuntimeServiceCommit();
   let convergenceClean = true;
@@ -132,16 +152,6 @@ export async function upgradeStateDirectory(params: {
     }
   }
   const convergenceNeeded = !buildId || convergedBuild !== buildId;
-  const heartbeatSource = normalizeHeartbeatRepairSource(snapshot);
-  const projectedHeartbeat = tryProjectRetiredHeartbeatConfig(heartbeatSource.sourceConfig);
-  const heartbeatMigration =
-    projectedHeartbeat && !isDeepStrictEqual(projectedHeartbeat, heartbeatSource.sourceConfig)
-      ? {
-          config: projectedHeartbeat,
-          changes: heartbeatSource.changes,
-          pendingStateMigration: true as const,
-        }
-      : undefined;
   let configRepair: AutomaticConfigRepairPlan | null = null;
   if (convergenceNeeded || !snapshot.valid || heartbeatMigration) {
     try {
@@ -247,7 +257,6 @@ export async function upgradeStateDirectory(params: {
     selection,
     async (): Promise<StateUpgradeResult> => {
       const outdated = outdatedDatabases(inventory.targets);
-      const protectedTargets = floorRaisingDatabases(inventory.targets);
       let dataMigrations: readonly DoctorStartupMigration[] = [];
       let dataPlanningFailed = false;
       if (convergenceNeeded || heartbeatMigration) {
@@ -268,7 +277,7 @@ export async function upgradeStateDirectory(params: {
       let bestEffortOnly = false;
       let restore: StateUpgradeRestore | undefined;
       try {
-        restore = await beginStateUpgradeRestore(env);
+        restore = heartbeatMigration ? heartbeatRestore : await beginStateUpgradeRestore(env);
         // Discovery used the original snapshot. A repaired mandatory config needs its own scan.
         legacySources =
           mandatoryConfig === snapshot.config && inventory.legacySources !== undefined
@@ -303,6 +312,7 @@ export async function upgradeStateDirectory(params: {
             };
           }
         }
+        let protectedTargets = floorRaisingDatabases(inventory.targets);
         if (restore && !skipMigration) {
           if (includeRepair && includeTarget && !isUpgradeRestorePath(stateDir, includeTarget)) {
             const reason = `The release trial cannot restore changed included config ${includeTarget}. Run openclaw doctor --fix before retrying the update. Nothing live was changed.`;
@@ -312,14 +322,17 @@ export async function upgradeStateDirectory(params: {
             }
             return { status: "refused", reason };
           }
-          const refusal = stateUpgradeRefusal(inventory, stateDir);
-          if (refusal) {
+          const recovery = planStateUpgradeRecovery(inventory, stateDir, config, {
+            retireLegacyHeartbeat: Boolean(heartbeatMigration && configRepair),
+          });
+          if (recovery.refusal) {
             if (bestEffortOnly) {
-              warnMigration("startup migration", refusal);
+              warnMigration("startup migration", recovery.refusal);
               return { status: "current" };
             }
-            return { status: "refused", reason: refusal };
+            return { status: "refused", reason: recovery.refusal };
           }
+          protectedTargets = recovery.protectedTargets;
         }
         if (!skipMigration) {
           await closeOpenClawStateDatabaseAsync();
@@ -541,6 +554,7 @@ export async function upgradeStateDirectory(params: {
                           source.sourceConfig,
                           env,
                           (warnings) => log.warn(warnings.join("\n")),
+                          { releaseTrial: restore !== undefined },
                         );
                         if (!isDeepStrictEqual(retired, heartbeatMigration.config)) {
                           throw new Error(
